@@ -1,9 +1,9 @@
 # -*- coding:utf-8 -*-
 import os
+import sys
 import requests
 import hashlib
 import time
-import copy
 import logging
 import random
 from typing import Dict, List, Optional, Union
@@ -26,7 +26,6 @@ SIGN_URL = "http://c.tieba.baidu.com/c/c/forum/sign"
 
 # 请求头
 HEADERS = {
-    'Host': 'tieba.baidu.com',
     'User-Agent': 'Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/39.0.2171.71 Safari/537.36',
     'Connection': 'keep-alive',
     'Accept-Encoding': 'gzip, deflate',
@@ -143,11 +142,13 @@ def get_tbs(bduss: str) -> str:
     :return: tbs字符串
     """
     logger.info("开始获取tbs")
-    headers = copy.deepcopy(HEADERS)
+    headers = HEADERS.copy()
     headers.update({COOKIE: f"{BDUSS}={bduss}"})
     
     try:
         result = get_json_response(TBS_URL, headers=headers)
+        if result.get('is_login') == 0 or TBS not in result:
+            raise ValueError("BDUSS 可能已失效，请重新获取")
         tbs = result[TBS]
         logger.info("tbs获取成功")
         return tbs
@@ -231,7 +232,7 @@ def client_sign(
     log_prefix = f"【{kw}】吧({idx+1}/{count})"
     logger.info(f"{log_prefix} 开始签到")
     
-    data = copy.deepcopy(SIGN_DATA)
+    data = SIGN_DATA.copy()
     data.update({
         BDUSS: bduss,
         FID: fid,
@@ -278,14 +279,15 @@ def main():
     bduss_env = os.getenv('BDUSS', '')
     if not bduss_env:
         logger.error("未检测到BDUSS环境变量")
-        return
+        sys.exit(1)
     
     bduss_list = [b.strip() for b in bduss_env.split('#') if validate_bduss(b.strip())]
     if not bduss_list:
         logger.error("没有有效的BDUSS")
-        return
+        sys.exit(1)
     
     logger.info(f"开始处理 {len(bduss_list)} 个用户")
+    failed_users = 0
     
     for user_idx, bduss in enumerate(bduss_list, 1):
         user_prefix = f"用户{user_idx}/{len(bduss_list)}"
@@ -303,6 +305,7 @@ def main():
                 
             total_forums = len(forums)
             last_request_time = time.time()
+            stats = {'success': 0, 'already': 0, 'failed': 0}
             
             # 逐个贴吧签到
             for forum_idx, forum in enumerate(forums, 1):
@@ -313,7 +316,7 @@ def main():
                     extra_delay = random.uniform(5, 10)
                     time.sleep(extra_delay)
                 
-                client_sign(
+                res = client_sign(
                     bduss=bduss,
                     tbs=tbs,
                     fid=forum['id'],
@@ -321,14 +324,27 @@ def main():
                     idx=forum_idx-1,
                     count=total_forums
                 )
+                error_code = res.get('error_code')
+                if error_code == '0':
+                    stats['success'] += 1
+                elif error_code == '160002':
+                    stats['already'] += 1
+                else:
+                    stats['failed'] += 1
                 
-            logger.info(f"{user_prefix} 处理完成")
+            logger.info(
+                f"{user_prefix} 处理完成: 共 {total_forums} 个贴吧, "
+                f"成功 {stats['success']}, 已签 {stats['already']}, 失败 {stats['failed']}"
+            )
             
         except Exception as e:
+            failed_users += 1
             logger.error(f"{user_prefix} 处理过程中出错: {str(e)}")
             continue
     
     logger.info("所有用户处理完成")
+    if failed_users == len(bduss_list):
+        sys.exit(1)
 
 if __name__ == '__main__':
     try:
