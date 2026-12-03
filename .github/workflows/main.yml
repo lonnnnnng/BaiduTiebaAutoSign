@@ -6,17 +6,18 @@ on:
       - master
   schedule:
     - cron: '0 3 * * *'
+  workflow_dispatch:  # 添加手动触发
  
 jobs:
   sign:
     runs-on: ubuntu-latest
     steps:
       - name: '检测代码'
-        uses: actions/checkout@v3
+        uses: actions/checkout@v5
       - name: '初始化Python'
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.8'
+          python-version: '3.x'
       - name: '安装依赖包'
         run: python -m pip install --upgrade requests
       - name: '开始签到'
