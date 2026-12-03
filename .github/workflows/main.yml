@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: '检测代码'
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
       - name: '初始化Python'
         uses: actions/setup-python@v5
         with:
