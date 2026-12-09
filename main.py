@@ -8,14 +8,11 @@ import logging
 import random
 from typing import Dict, List, Optional, Union
 
-# 配置日志
+# 配置日志（只输出到 stdout/stderr，CI 里直接进 Action 日志，不落本地文件）
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler('tieba_sign.log', encoding='utf-8')
-    ]
+    handlers=[logging.StreamHandler()]
 )
 logger = logging.getLogger(__name__)
 
@@ -61,6 +58,16 @@ KW = "kw"
 # SIGN_VERIFY=0 可关掉复检（更快，但无法发现「报成功其实没签上」）
 VERIFY_ENABLED = os.getenv('SIGN_VERIFY', '1').lower() not in ('0', 'false', 'no', 'off', '')
 VERIFY_DELAY = float(os.getenv('VERIFY_DELAY', '1.2'))  # 复检前基础等待秒数
+VERIFY_RETRY = 1                                        # 复检请求失败时的额外重试次数
+
+# 关注列表分页
+PAGE_SIZE = 50          # 单页条数（服务端可能再截断，靠循环翻页兜底）
+MAX_PAGES = 20          # 最多翻 20 页，防止异常响应导致死循环
+PAGE_RETRY = 1          # 单页请求失败时的重试次数
+
+# tbs 刷新
+TBS_REFRESH_EVERY = 30  # 每签这么多贴吧刷新一次 tbs
+TBS_RETRY_CODES = {'340006'}  # 这些错误码视为 tbs 失效，刷新 tbs 后重签一次
 
 # 单个贴吧的签到状态
 STATUS_SUCCESS = 'success'          # 首次返回 0 且复检返回 160002，确认已计入
@@ -129,13 +136,14 @@ def get_json_response(
     url: str, 
     method: str = 'get', 
     headers: Optional[Dict] = None, 
-    data: Optional[Dict] = None
+    data: Optional[Dict] = None,
+    retry: int = 3
 ) -> Dict:
     """
     获取JSON格式响应
     :return: 解析后的JSON字典
     """
-    response = safe_request(url, method, headers, data)
+    response = safe_request(url, method, headers, data, retry=retry)
     try:
         return response.json()
     except ValueError as e:
@@ -167,8 +175,8 @@ def get_tbs(bduss: str) -> str:
     
     try:
         result = get_json_response(TBS_URL, headers=headers)
-        if result.get('is_login') == 0 or TBS not in result:
-            raise ValueError("BDUSS 可能已失效，请重新获取")
+        if str(result.get('is_login', '')) != '1' or TBS not in result:
+            raise ValueError(f"BDUSS 可能已失效（is_login={result.get('is_login')}）请重新获取")
         tbs = result[TBS]
         logger.info("tbs获取成功")
         return tbs
@@ -178,16 +186,16 @@ def get_tbs(bduss: str) -> str:
 
 def get_favorite(bduss: str) -> List[Dict]:
     """
-    获取用户关注的贴吧列表
+    获取用户关注的贴吧列表：翻完所有页，按 fid 去重
     :param bduss: 用户BDUSS
-    :return: 贴吧列表
+    :return: [{'id': fid, 'name': 吧名}, ...]
     """
     logger.info("开始获取关注的贴吧")
     forums = []
+    seen = set()
     page_no = 1
-    page_size = 200
-    
-    while True:
+
+    while page_no <= MAX_PAGES:
         data = {
             'BDUSS': bduss,
             '_client_type': '2',
@@ -196,38 +204,58 @@ def get_favorite(bduss: str) -> List[Dict]:
             '_phone_imei': '000000000000000',
             'from': '1008621y',
             'page_no': str(page_no),
-            'page_size': str(page_size),
+            'page_size': str(PAGE_SIZE),
             'model': 'MI+5',
             'net_type': '1',
             'timestamp': str(int(time.time())),
             'vcode_tag': '11',
         }
         data = encodeData(data)
-        
-        try:
-            res = get_json_response(LIKIE_URL, 'post', HEADERS, data)
-            
-            # 处理返回数据
-            if 'forum_list' in res:
-                for forum_type in ['non-gconforum', 'gconforum']:
-                    if forum_type in res['forum_list']:
-                        items = res['forum_list'][forum_type]
-                        if isinstance(items, list):
-                            forums.extend(items)
-                        elif isinstance(items, dict):
-                            forums.append(items)
-            
-            # 检查是否还有更多
-            if res.get('has_more') != '1':
+
+        res = None
+        for attempt in range(PAGE_RETRY + 1):
+            try:
+                res = get_json_response(LIKIE_URL, 'post', HEADERS, data)
                 break
-                
-            page_no += 1
-            time.sleep(random.uniform(1, 2))
-            
-        except Exception as e:
-            logger.error(f"获取贴吧列表出错: {e}")
+            except Exception as e:
+                logger.warning(f"获取第{page_no}页贴吧列表失败(尝试 {attempt+1}/{PAGE_RETRY+1}): {e}")
+                if attempt < PAGE_RETRY:
+                    time.sleep(2 + random.uniform(0, 1))
+
+        if res is None:
+            logger.error(f"获取第{page_no}页失败，列表可能不完整（已拿到 {len(forums)} 个吧，请人工核对）")
             break
-    
+
+        added = 0
+        forum_list = res.get('forum_list') if isinstance(res.get('forum_list'), dict) else {}
+        for forum_type in ('non-gconforum', 'gconforum'):
+            items = forum_list.get(forum_type)
+            if isinstance(items, dict):
+                items = [items]
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                fid = str(item.get('id') or item.get('forum_id') or '').strip()
+                name = str(item.get('name') or item.get('forum_name') or '').strip()
+                if not fid or not name or fid in seen:
+                    continue
+                seen.add(fid)
+                forums.append({'id': fid, 'name': name})
+                added += 1
+
+        has_more = str(res.get('has_more', '0'))
+        logger.info(f"第{page_no}页：新增 {added} 个吧，累计 {len(forums)} 个，has_more={has_more}")
+        if has_more != '1':
+            break
+        page_no += 1
+        time.sleep(random.uniform(1, 2))
+
+    if page_no > MAX_PAGES:
+        logger.warning(f"已翻到最大页数 {MAX_PAGES}，关注列表可能被截断")
+    if not forums:
+        logger.warning("没有拿到任何关注的贴吧，请检查 BDUSS 是否有效")
     logger.info(f"共获取到 {len(forums)} 个关注的贴吧")
     return forums
 
@@ -235,10 +263,12 @@ def post_sign(
     bduss: str,
     tbs: str,
     fid: str,
-    kw: str
+    kw: str,
+    retry: int = 2
 ) -> Dict:
     """
     发一次客户端签到请求（不判断结果）
+    :param retry: 网络层重试次数，签到请求不宜多试，避免放大风控
     """
     data = SIGN_DATA.copy()
     data.update({
@@ -249,7 +279,7 @@ def post_sign(
         TIMESTAMP: str(int(time.time()))
     })
     data = encodeData(data)
-    return get_json_response(SIGN_URL, 'post', HEADERS, data)
+    return get_json_response(SIGN_URL, 'post', HEADERS, data, retry=retry)
 
 def slim_resp(resp: Optional[Dict]) -> Dict:
     """
@@ -279,10 +309,19 @@ def verify_sign(
     """
     time.sleep(max(0.0, VERIFY_DELAY) + random.uniform(0, 0.8))
 
-    resp = post_sign(bduss, tbs, fid, kw)
-    code, msg = str(resp.get('error_code', '')), (resp.get('error_msg') or '')
-    ok = True if code == '160002' else False
-    return {'ok': ok, 'code': code, 'msg': msg, 'raw': resp, 'error': ''}
+    last_error = ''
+    for attempt in range(VERIFY_RETRY + 1):
+        try:
+            resp = post_sign(bduss, tbs, fid, kw)
+            code, msg = str(resp.get('error_code', '')), (resp.get('error_msg') or '')
+            return {'ok': code == '160002', 'code': code, 'msg': msg, 'raw': resp, 'error': ''}
+        except Exception as e:
+            last_error = str(e)
+            if attempt < VERIFY_RETRY:
+                logger.warning(f"复检请求失败(尝试 {attempt+1}/{VERIFY_RETRY+1}): {e}，稍后重试")
+                time.sleep(1.5 + random.uniform(0, 1))
+
+    raise RuntimeError(last_error)
 
 def client_sign(
     bduss: str, 
@@ -431,7 +470,14 @@ def describe_issue(rec: Dict) -> str:
     )
 
 
+def emit_annotation(level: str, message: str) -> None:
+    """GitHub Actions 里输出注解（只提示，不改变退出码），本地运行则跳过"""
+    if os.getenv('GITHUB_ACTIONS') == 'true':
+        print(f"::{level}::{message}")
+
 def main():
+    global s
+
     # 从环境变量获取BDUSS
     bduss_env = os.getenv('BDUSS', '')
     if not bduss_env:
@@ -450,11 +496,14 @@ def main():
         user_prefix = f"用户{user_idx}/{len(bduss_list)}"
         logger.info(f"{user_prefix} 开始处理")
 
+        # 每个账号独立 Session，避免多账号之间 cookie 串号
+        s = requests.Session()
+
         try:
             # 获取tbs
             tbs = get_tbs(bduss)
 
-            # 获取贴吧列表
+            # 获取贴吧列表（已翻完所有页并按 fid 去重）
             forums = get_favorite(bduss)
             if not forums:
                 logger.info(f"{user_prefix} 没有获取到关注的贴吧")
@@ -466,6 +515,24 @@ def main():
 
             # 逐个贴吧签到，每条结果都以 [明细] 开头写进日志
             for forum_idx, forum in enumerate(forums, 1):
+                fid = str(forum.get('id') or '').strip()
+                kw = str(forum.get('name') or '').strip()
+
+                # 列表里字段缺失时只跳过这一个吧，不能中断整个用户
+                if not fid or not kw:
+                    record = {
+                        'kw': kw or '(未知吧名)',
+                        'fid': fid or '-',
+                        'status': STATUS_FAILED,
+                        'reason': '关注列表里缺少 fid 或吧名，已跳过',
+                        'first': {},
+                        'verify': {},
+                        'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+                    }
+                    stats[STATUS_FAILED] += 1
+                    logger.info(f"{user_prefix} {describe_issue(record)}")
+                    continue
+
                 last_request_time = smart_delay(last_request_time)
 
                 # 每10个贴吧增加额外延迟
@@ -473,14 +540,40 @@ def main():
                     extra_delay = random.uniform(5, 10)
                     time.sleep(extra_delay)
 
+                # 定期刷新 tbs，避免长跑后过期
+                if forum_idx > 1 and (forum_idx - 1) % TBS_REFRESH_EVERY == 0:
+                    try:
+                        tbs = get_tbs(bduss)
+                        logger.info(f"{user_prefix} 已刷新 tbs（第{forum_idx}个吧开始前）")
+                    except Exception as e:
+                        logger.warning(f"{user_prefix} 刷新 tbs 失败，继续用旧 tbs: {e}")
+
                 result = client_sign(
                     bduss=bduss,
                     tbs=tbs,
-                    fid=forum['id'],
-                    kw=forum['name'],
+                    fid=fid,
+                    kw=kw,
                     idx=forum_idx-1,
                     count=total_forums
                 )
+
+                # tbs 失效：刷新后原样重签一次
+                first_code = str((result.get('first') or {}).get('error_code') or '')
+                if result.get('status') == STATUS_FAILED and first_code in TBS_RETRY_CODES:
+                    logger.warning(f"{user_prefix} 【{kw}】返回 {first_code}（tbs 失效），刷新 tbs 后重签一次")
+                    try:
+                        tbs = get_tbs(bduss)
+                        result = client_sign(
+                            bduss=bduss,
+                            tbs=tbs,
+                            fid=fid,
+                            kw=kw,
+                            idx=forum_idx-1,
+                            count=total_forums
+                        )
+                    except Exception as e:
+                        logger.error(f"{user_prefix} 刷新 tbs 失败，【{kw}】保持失败状态: {e}")
+
                 status = result.get('status') or STATUS_FAILED
                 stats[status] = stats.get(status, 0) + 1
                 logger.info(f"{user_prefix} {describe_issue(result)}")
@@ -494,10 +587,11 @@ def main():
             bad = stats[STATUS_FAILED] + stats[STATUS_FAKE] + stats[STATUS_UNVERIFIED]
             if bad:
                 logger.warning(f"{user_prefix} 有 {bad} 个贴吧没有签到成功，原因见上面 [明细] 行")
+                emit_annotation('warning', f"{user_prefix} 有 {bad} 个贴吧没有签到成功")
 
         except Exception as e:
             failed_users += 1
-            logger.error(f"{user_prefix} 处理过程中出错: {str(e)}")
+            logger.error(f"{user_prefix} 处理过程中出错: {str(e)}", exc_info=True)
             continue
 
     logger.info("所有用户处理完成")
