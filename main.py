@@ -57,8 +57,9 @@ KW = "kw"
 # 签到校验与结果输出配置
 # SIGN_VERIFY=0 可关掉复检（更快，但无法发现「报成功其实没签上」）
 VERIFY_ENABLED = os.getenv('SIGN_VERIFY', '1').lower() not in ('0', 'false', 'no', 'off', '')
-VERIFY_DELAY = float(os.getenv('VERIFY_DELAY', '1.2'))  # 复检前基础等待秒数
+VERIFY_DELAY = float(os.getenv('VERIFY_DELAY', '3.0'))  # 复检前基础等待秒数
 VERIFY_RETRY = 1                                        # 复检请求失败时的额外重试次数
+LIMIT_CODES = {'340011', '340013'}  # 限流/频率限制：复检拿到这些码只能算「无法确认」
 
 # 关注列表分页
 PAGE_SIZE = 50          # 单页条数（服务端可能再截断，靠循环翻页兜底）
@@ -292,7 +293,17 @@ def slim_resp(resp: Optional[Dict]) -> Dict:
         'error_code': '' if code is None else str(code),
         'error_msg': resp.get('error_msg') or '',
         'user_sign_rank': info.get('user_sign_rank', ''),
+        'is_sign_in': info.get('is_sign_in', ''),
+        'cont_sign_num': info.get('cont_sign_num', ''),
+        'total_sign_num': info.get(
+            'total_sign_num', info.get('cout_total_sing_num', info.get('cont_total_sign_num', ''))
+        ),
     }
+
+def fmt_field(info: Dict, key: str) -> str:
+    """字段格式化成日志用文本：0 和 False 要保留，缺省才显示 -"""
+    value = info.get(key, '')
+    return '-' if value is None or value == '' else str(value)
 
 def verify_sign(
     bduss: str,
@@ -376,28 +387,38 @@ def client_sign(
         return record
 
     # ---- 第二层：返回 0，先看响应自带的签到信息 ----
+    # 判定顺序：is_sign_in（官方布尔位）> user_sign_rank > 复检
     user_info = first.get('user_info') if isinstance(first.get('user_info'), dict) else None
-    rank = str(user_info.get('user_sign_rank', '')) if user_info else ''
+    rank = str(user_info.get('user_sign_rank', '')).strip() if user_info else ''
+    is_sign_in = str(user_info.get('is_sign_in', '')).strip() if user_info else ''
     record['rank'] = rank
 
-    if user_info is None:
+    if is_sign_in not in ('', '0'):
         record.update(
-            status=STATUS_FAKE,
-            reason="error_code=0 但响应里没有 user_info，服务端未返回签到信息"
+            status=STATUS_SUCCESS,
+            reason=f"is_sign_in={is_sign_in}，签到成功，rank={rank or '-'}"
         )
         return record
 
-    if rank in ('', '0'):
+    if user_info is not None and is_sign_in == '' and rank not in ('', '0'):
+        # 老版本响应没有 is_sign_in 字段时，退回用当天签到排名判断
         record.update(
-            status=STATUS_FAKE,
-            reason=f"error_code=0 但 user_sign_rank={rank or '空'}，签到未真正计入"
+            status=STATUS_SUCCESS,
+            reason=f"响应未返回 is_sign_in，按 user_sign_rank={rank} 判定签到成功"
         )
         return record
+
+    # 走到这里说明响应自检没通过，只有这种情况才复检
+    suspect_reason = (
+        "error_code=0 但响应里没有 user_info"
+        if user_info is None
+        else f"error_code=0 但 is_sign_in={is_sign_in or '缺失'}、user_sign_rank={rank or '空'}"
+    )
 
     if not VERIFY_ENABLED:
         record.update(
-            status=STATUS_SUCCESS,
-            reason=f"未复检（SIGN_VERIFY=0），仅凭 error_code=0，rank={rank}"
+            status=STATUS_UNVERIFIED,
+            reason=f"{suspect_reason}，且未启用复检（SIGN_VERIFY=0），无法确认"
         )
         return record
 
@@ -414,24 +435,31 @@ def client_sign(
     if second.get('ok') is True:
         record.update(
             status=STATUS_SUCCESS,
-            reason=f"复检返回 160002，确认已签到，rank={rank}"
+            reason=f"{suspect_reason}；复检返回 160002，确认已签到"
         )
     elif second.get('ok') is False:
-        code2, msg2 = second.get('code', ''), second.get('msg') or ''
-        record.update(
-            status=STATUS_FAKE,
-            reason=(
-                f"首次返回 error_code=0（rank={rank}），"
-                f"复检仍返回 error_code={code2 or '空'} error_msg={msg2 or '无'}，服务端未记录签到"
+        code2, msg2 = str(second.get('code', '')), second.get('msg') or ''
+        if code2 in LIMIT_CODES or code2 in TBS_RETRY_CODES:
+            # 被限流 / tbs 失效：只说明复检没做成，不能证明签到失败
+            record.update(
+                status=STATUS_UNVERIFIED,
+                reason=(
+                    f"{suspect_reason}；复检返回 error_code={code2} "
+                    f"error_msg={msg2 or '无'}（限流或 tbs 失效），无法确认是否签到成功"
+                )
             )
-        )
+        else:
+            record.update(
+                status=STATUS_FAKE,
+                reason=(
+                    f"{suspect_reason}；复检仍返回 error_code={code2 or '空'} "
+                    f"error_msg={msg2 or '无'}，服务端未记录签到"
+                )
+            )
     else:
         record.update(
             status=STATUS_UNVERIFIED,
-            reason=(
-                f"首次返回 error_code=0（rank={rank}），复检请求失败无法确认: "
-                f"{second.get('error') or '未知原因'}"
-            )
+            reason=f"{suspect_reason}；复检请求失败无法确认: {second.get('error') or '未知原因'}"
         )
 
     return record
@@ -463,7 +491,10 @@ def describe_issue(rec: Dict) -> str:
         f"{rec['kw']} (fid={rec['fid']}) | "
         f"首次 error_code={first.get('error_code') or '空'} "
         f"error_msg={first.get('error_msg') or '无'} "
-        f"rank={first.get('user_sign_rank') or '-'} | "
+        f"rank={fmt_field(first, 'user_sign_rank')} "
+        f"is_sign_in={fmt_field(first, 'is_sign_in')} "
+        f"连签={fmt_field(first, 'cont_sign_num')} "
+        f"累计={fmt_field(first, 'total_sign_num')} | "
         f"复检 error_code={verify.get('error_code') or '无'} "
         f"error_msg={verify.get('error_msg') or '无'} | "
         f"原因: {rec['reason']}"
