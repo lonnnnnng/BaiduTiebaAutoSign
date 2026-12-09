@@ -55,9 +55,6 @@ coverage.xml
 *.mo
 *.pot
 
-# 签到明细（本地运行产物）
-sign_result.json
-
 # Django stuff:
 *.log
 local_settings.py

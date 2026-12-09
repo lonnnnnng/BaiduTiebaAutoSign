@@ -6,7 +6,6 @@ import hashlib
 import time
 import logging
 import random
-import json
 from typing import Dict, List, Optional, Union
 
 # 配置日志
@@ -62,7 +61,6 @@ KW = "kw"
 # SIGN_VERIFY=0 可关掉复检（更快，但无法发现「报成功其实没签上」）
 VERIFY_ENABLED = os.getenv('SIGN_VERIFY', '1').lower() not in ('0', 'false', 'no', 'off', '')
 VERIFY_DELAY = float(os.getenv('VERIFY_DELAY', '1.2'))  # 复检前基础等待秒数
-RESULT_FILE = os.getenv('SIGN_RESULT_FILE', 'sign_result.json')
 
 # 单个贴吧的签到状态
 STATUS_SUCCESS = 'success'          # 首次返回 0 且复检返回 160002，确认已计入
@@ -332,12 +330,10 @@ def client_sign(
 
     if code == '160002':
         record.update(status=STATUS_ALREADY, reason=error_msg or '今日已签到')
-        logger.info(f"{log_prefix} {record['reason']}")
         return record
 
     if code != '0':
         record.update(status=STATUS_FAILED, reason=f"error_code={code or '空'} error_msg={error_msg or '无'}")
-        logger.warning(f"{log_prefix} 签到失败，{record['reason']}")
         return record
 
     # ---- 第二层：返回 0，先看响应自带的签到信息 ----
@@ -350,7 +346,6 @@ def client_sign(
             status=STATUS_FAKE,
             reason="error_code=0 但响应里没有 user_info，服务端未返回签到信息"
         )
-        logger.warning(f"{log_prefix} 疑似假成功：{record['reason']}")
         return record
 
     if rank in ('', '0'):
@@ -358,7 +353,6 @@ def client_sign(
             status=STATUS_FAKE,
             reason=f"error_code=0 但 user_sign_rank={rank or '空'}，签到未真正计入"
         )
-        logger.warning(f"{log_prefix} 疑似假成功：{record['reason']}")
         return record
 
     if not VERIFY_ENABLED:
@@ -366,7 +360,6 @@ def client_sign(
             status=STATUS_SUCCESS,
             reason=f"未复检（SIGN_VERIFY=0），仅凭 error_code=0，rank={rank}"
         )
-        logger.info(f"{log_prefix} 签到成功，第{rank}个签到（未复检）")
         return record
 
     # ---- 第三层：复检 ----
@@ -384,7 +377,6 @@ def client_sign(
             status=STATUS_SUCCESS,
             reason=f"复检返回 160002，确认已签到，rank={rank}"
         )
-        logger.info(f"{log_prefix} 签到成功，第{rank}个签到（已复检）")
     elif second.get('ok') is False:
         code2, msg2 = second.get('code', ''), second.get('msg') or ''
         record.update(
@@ -394,7 +386,6 @@ def client_sign(
                 f"复检仍返回 error_code={code2 or '空'} error_msg={msg2 or '无'}，服务端未记录签到"
             )
         )
-        logger.warning(f"{log_prefix} 假成功：{record['reason']}")
     else:
         record.update(
             status=STATUS_UNVERIFIED,
@@ -403,7 +394,6 @@ def client_sign(
                 f"{second.get('error') or '未知原因'}"
             )
         )
-        logger.warning(f"{log_prefix} 无法确认：{record['reason']}")
 
     return record
 
@@ -425,87 +415,21 @@ def empty_stats() -> Dict:
 
 def describe_issue(rec: Dict) -> str:
     """
-    把一条非成功记录压成一行，便于在日志里直接对账
+    把一条签到记录压成一行，直接写进 Actions 日志里方便对账
     """
     first = rec.get('first') or {}
     verify = rec.get('verify') or {}
     return (
-        f"[{STATUS_LABELS.get(rec['status'], rec['status'])}] {rec['kw']} (fid={rec['fid']}) | "
+        f"[明细] {STATUS_LABELS.get(rec['status'], rec['status'])} | "
+        f"{rec['kw']} (fid={rec['fid']}) | "
         f"首次 error_code={first.get('error_code') or '空'} "
-        f"error_msg={first.get('error_msg') or '无'} | "
+        f"error_msg={first.get('error_msg') or '无'} "
+        f"rank={first.get('user_sign_rank') or '-'} | "
         f"复检 error_code={verify.get('error_code') or '无'} "
         f"error_msg={verify.get('error_msg') or '无'} | "
-        f"{rec.get('time', '')} | 原因: {rec['reason']}"
+        f"原因: {rec['reason']}"
     )
 
-def write_result_file(results: List[Dict]) -> None:
-    """
-    把本次签到明细写成 JSON，方便事后排查（CI 里也可作为 artifact 上传）
-    """
-    try:
-        payload = {
-            'time': time.strftime('%Y-%m-%d %H:%M:%S'),
-            'verify_enabled': VERIFY_ENABLED,
-            'verify_delay': VERIFY_DELAY,
-            'users': results,
-        }
-        with open(RESULT_FILE, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        logger.info(f"签到明细已写入 {RESULT_FILE}")
-    except Exception as e:
-        logger.warning(f"写入结果文件 {RESULT_FILE} 失败: {e}")
-
-def write_step_summary(results: List[Dict]) -> None:
-    """
-    GitHub Actions 里把结果直接写到运行摘要页；本地运行则跳过
-    """
-    summary_path = os.getenv('GITHUB_STEP_SUMMARY')
-    if not summary_path:
-        return
-
-    def esc(text) -> str:
-        return str(text).replace('|', r'\|').replace('\n', ' ')
-
-    try:
-        lines = ['## 贴吧签到结果', '']
-        if not VERIFY_ENABLED:
-            lines.append('> 注意：SIGN_VERIFY=0，本次未做复检，「成功」仅代表接口返回 error_code=0。')
-            lines.append('')
-
-        for r in results:
-            st = r.get('stats') or empty_stats()
-            lines.append(
-                f"**用户{r['user']}**：共 {r['total']} 个吧 —— "
-                f"成功 {st[STATUS_SUCCESS]} / 已签 {st[STATUS_ALREADY]} / "
-                f"失败 {st[STATUS_FAILED]} / 假成功 {st[STATUS_FAKE]} / 未确认 {st[STATUS_UNVERIFIED]}"
-            )
-            if r.get('error'):
-                lines.append(f"")
-                lines.append(f"处理出错：{esc(r['error'])}")
-            lines.append('')
-
-            issues = r.get('issues') or []
-            if issues:
-                lines.append('| 状态 | 吧名 | fid | 首次返回 | 复检返回 | 原因 |')
-                lines.append('| --- | --- | --- | --- | --- | --- |')
-                for it in issues:
-                    first = it.get('first') or {}
-                    verify = it.get('verify') or {}
-                    lines.append(
-                        f"| {STATUS_LABELS.get(it['status'], it['status'])} | {esc(it['kw'])} | {esc(it['fid'])} | "
-                        f"{esc(first.get('error_code') or '-')}:{esc(first.get('error_msg') or '-')} | "
-                        f"{esc(verify.get('error_code') or '-')}:{esc(verify.get('error_msg') or '-')} | "
-                        f"{esc(it['reason'])} |"
-                    )
-                lines.append('')
-
-        if not any(r.get('issues') for r in results):
-            lines.append('本次所有贴吧均已签到或已签，无异常。')
-
-        with open(summary_path, 'a', encoding='utf-8') as f:
-            f.write('\n'.join(lines) + '\n')
-    except Exception as e:
-        logger.warning(f"写入 GitHub Step Summary 失败: {e}")
 
 def main():
     # 从环境变量获取BDUSS
@@ -513,47 +437,43 @@ def main():
     if not bduss_env:
         logger.error("未检测到BDUSS环境变量")
         sys.exit(1)
-    
+
     bduss_list = [b.strip() for b in bduss_env.split('#') if validate_bduss(b.strip())]
     if not bduss_list:
         logger.error("没有有效的BDUSS")
         sys.exit(1)
-    
+
     logger.info(f"开始处理 {len(bduss_list)} 个用户")
     failed_users = 0
-    results = []
-    
+
     for user_idx, bduss in enumerate(bduss_list, 1):
         user_prefix = f"用户{user_idx}/{len(bduss_list)}"
         logger.info(f"{user_prefix} 开始处理")
-        
+
         try:
             # 获取tbs
             tbs = get_tbs(bduss)
-            
+
             # 获取贴吧列表
             forums = get_favorite(bduss)
             if not forums:
                 logger.info(f"{user_prefix} 没有获取到关注的贴吧")
-                results.append({'user': user_idx, 'total': 0, 'stats': empty_stats(), 'issues': []})
                 continue
-                
+
             total_forums = len(forums)
             last_request_time = time.time()
             stats = empty_stats()
-            issues = []
-            records = []
-            
-            # 逐个贴吧签到
+
+            # 逐个贴吧签到，每条结果都以 [明细] 开头写进日志
             for forum_idx, forum in enumerate(forums, 1):
                 last_request_time = smart_delay(last_request_time)
-                
+
                 # 每10个贴吧增加额外延迟
                 if forum_idx % 10 == 0:
                     extra_delay = random.uniform(5, 10)
                     time.sleep(extra_delay)
-                
-                res = client_sign(
+
+                result = client_sign(
                     bduss=bduss,
                     tbs=tbs,
                     fid=forum['id'],
@@ -561,47 +481,24 @@ def main():
                     idx=forum_idx-1,
                     count=total_forums
                 )
-                status = res.get('status') or STATUS_FAILED
-                records.append(res)
+                status = result.get('status') or STATUS_FAILED
                 stats[status] = stats.get(status, 0) + 1
-                if status not in (STATUS_SUCCESS, STATUS_ALREADY):
-                    issues.append(res)
-                
+                logger.info(f"{user_prefix} {describe_issue(result)}")
+
             logger.info(
                 f"{user_prefix} 处理完成: 共 {total_forums} 个贴吧, "
                 f"成功 {stats[STATUS_SUCCESS]}, 已签 {stats[STATUS_ALREADY]}, "
                 f"失败 {stats[STATUS_FAILED]}, 假成功 {stats[STATUS_FAKE]}, "
                 f"未确认 {stats[STATUS_UNVERIFIED]}"
             )
-            if issues:
-                logger.warning(f"{user_prefix} 有 {len(issues)} 个贴吧未确认签到，逐条明细：")
-                for rec in issues:
-                    logger.warning(f"{user_prefix} {describe_issue(rec)}")
-            else:
-                logger.info(f"{user_prefix} 所有贴吧均已确认签到")
+            bad = stats[STATUS_FAILED] + stats[STATUS_FAKE] + stats[STATUS_UNVERIFIED]
+            if bad:
+                logger.warning(f"{user_prefix} 有 {bad} 个贴吧没有签到成功，原因见上面 [明细] 行")
 
-            results.append({
-                'user': user_idx,
-                'total': total_forums,
-                'stats': stats,
-                'issues': issues,
-                'forums': records,
-            })
-            
         except Exception as e:
             failed_users += 1
             logger.error(f"{user_prefix} 处理过程中出错: {str(e)}")
-            results.append({
-                'user': user_idx,
-                'total': 0,
-                'stats': empty_stats(),
-                'issues': [],
-                'error': str(e),
-            })
             continue
-    
-    write_result_file(results)
-    write_step_summary(results)
 
     logger.info("所有用户处理完成")
     if failed_users == len(bduss_list):
