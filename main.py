@@ -18,6 +18,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# 第三方库的 DEBUG 只有 HTTP 连接/响应行，会把业务日志淹没，统一压到 WARNING
+for _noisy in ('urllib3', 'requests', 'charset_normalizer', 'urllib3.connectionpool'):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
 # API 地址
 TBS_URL = "http://tieba.baidu.com/dc/common/tbs"
 LIKIE_URL = "http://c.tieba.baidu.com/c/f/forum/like"
@@ -493,16 +497,27 @@ def empty_stats() -> Dict:
         STATUS_FAKE, STATUS_UNVERIFIED, STATUS_SHIELDED,
     )}
 
-def describe_issue(rec: Dict) -> str:
+def describe_issue(rec: Dict, with_stats: bool = False) -> str:
     """
-    把一条未成功的签到记录压成一行，格式尽量紧凑
+    把一条签到记录压成一行
     例：[失败] 某吧 (fid=123) | 首次 code=300004 加载数据失败 | 原因: ...
+    :param with_stats: 是否附带 rank / is_sign_in / 连签 / 累计（DEBUG 逐吧明细用）
     """
     first = rec.get('first') or {}
     verify = rec.get('verify') or {}
     label = STATUS_LABELS.get(rec['status'], rec['status'])
 
     parts = [f"[{label}] {rec['kw']} (fid={rec['fid']})"]
+
+    # DEBUG 逐吧明细时补上签到统计，方便核对签到是否真的生效
+    if with_stats:
+        def _v(key: str) -> str:
+            value = first.get(key, '')
+            return '-' if value is None or value == '' else str(value)
+        parts.append(
+            f"rank={_v('user_sign_rank')} is_sign_in={_v('is_sign_in')} "
+            f"连签={_v('cont_sign_num')} 累计={_v('total_sign_num')}"
+        )
 
     first_desc = f"首次 code={first.get('error_code') or '空'}"
     if first.get('error_msg'):
@@ -681,6 +696,9 @@ def main():
                 stats[status] = stats.get(status, 0) + 1
                 if status not in (STATUS_SUCCESS, STATUS_ALREADY):
                     issues.append(result)
+                else:
+                    # 成功/已签默认不打印，DEBUG 时逐吧输出，便于核对是否真生效
+                    logger.debug(f"{user_prefix} {describe_issue(result, with_stats=True)}")
 
                 if forum_idx % PROGRESS_EVERY == 0 and forum_idx < total_forums:
                     logger.info(f"{user_prefix} 进度 {forum_idx}/{total_forums}")
