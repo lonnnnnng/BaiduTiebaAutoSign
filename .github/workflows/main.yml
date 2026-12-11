@@ -6,7 +6,12 @@ on:
       - master
   schedule:
     - cron: '0 3 * * *'
-  workflow_dispatch:  # 添加手动触发
+  workflow_dispatch:  # 手动触发；需要看细节时勾选 debug
+    inputs:
+      debug:
+        description: '输出 DEBUG 日志（列表分页 / tbs 刷新 / 重签过程）'
+        type: boolean
+        default: false
  
 jobs:
   sign:
@@ -23,4 +28,5 @@ jobs:
       - name: '开始签到'
         env:
           BDUSS: ${{ secrets.BDUSS }}
+          LOG_LEVEL: ${{ inputs.debug && 'DEBUG' || 'INFO' }}
         run: python main.py
