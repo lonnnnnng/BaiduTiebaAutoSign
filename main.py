@@ -68,7 +68,10 @@ PAGE_RETRY = 1          # 单页请求失败时的重试次数
 
 # tbs 刷新
 TBS_REFRESH_EVERY = 30  # 每签这么多贴吧刷新一次 tbs
-TBS_RETRY_CODES = {'340006'}  # 这些错误码视为 tbs 失效，刷新 tbs 后重签一次
+# 340006 实测与 tbs 无关（刷新 tbs 后重签仍是 340006），不再放进这里
+TBS_RETRY_CODES = set()
+SHIELD_CODES = {'340006'}   # 吧被屏蔽 / 目录未审批：本来就签不了，不算脚本失败
+RETRY_CODES = {'300004'}    # 服务端临时错误（加载数据失败）：重签一次大概率能成
 
 # 单个贴吧的签到状态
 STATUS_SUCCESS = 'success'          # 首次返回 0 且复检返回 160002，确认已计入
@@ -76,6 +79,7 @@ STATUS_ALREADY = 'already'          # 首次即返回 160002（今日已签到�
 STATUS_FAILED = 'failed'            # 接口明确返回失败，或请求异常
 STATUS_FAKE = 'fake_success'        # 首次报成功，但复检证明服务端没记录
 STATUS_UNVERIFIED = 'unverified'    # 首次报成功，但复检拿不到结论
+STATUS_SHIELDED = 'shielded'        # 吧被屏蔽 / 目录异常，本来无法签到
 
 STATUS_LABELS = {
     STATUS_SUCCESS: '成功',
@@ -83,6 +87,7 @@ STATUS_LABELS = {
     STATUS_FAILED: '失败',
     STATUS_FAKE: '假成功',
     STATUS_UNVERIFIED: '未确认',
+    STATUS_SHIELDED: '被屏蔽',
 }
 
 # 全局会话
@@ -382,6 +387,14 @@ def client_sign(
         record.update(status=STATUS_ALREADY, reason=error_msg or '今日已签到')
         return record
 
+    if code in SHIELD_CODES:
+        # 340006「贴吧目录出问题啦」= 吧被屏蔽/目录未审批，刷新 tbs 也没用
+        record.update(
+            status=STATUS_SHIELDED,
+            reason=f"error_code={code} {error_msg or ''}（贴吧被屏蔽或目录异常，无法签到）".strip()
+        )
+        return record
+
     if code != '0':
         record.update(status=STATUS_FAILED, reason=f"error_code={code or '空'} error_msg={error_msg or '无'}")
         return record
@@ -477,8 +490,11 @@ def smart_delay(last_time: float, base_delay: float = 1.0) -> float:
     return time.time()
 
 def empty_stats() -> Dict:
-    """五种签到状态的计数容器"""
-    return {k: 0 for k in (STATUS_SUCCESS, STATUS_ALREADY, STATUS_FAILED, STATUS_FAKE, STATUS_UNVERIFIED)}
+    """六种签到状态的计数容器"""
+    return {k: 0 for k in (
+        STATUS_SUCCESS, STATUS_ALREADY, STATUS_FAILED,
+        STATUS_FAKE, STATUS_UNVERIFIED, STATUS_SHIELDED,
+    )}
 
 def describe_issue(rec: Dict) -> str:
     """
@@ -605,6 +621,19 @@ def main():
                     except Exception as e:
                         logger.error(f"{user_prefix} 刷新 tbs 失败，【{kw}】保持失败状态: {e}")
 
+                # 服务端临时错误：直接重签一次（不需要刷新 tbs）
+                if result.get('status') == STATUS_FAILED and first_code in RETRY_CODES:
+                    logger.warning(f"{user_prefix} 【{kw}】返回 {first_code}（服务端临时错误），重签一次")
+                    time.sleep(1.5 + random.uniform(0, 1))
+                    result = client_sign(
+                        bduss=bduss,
+                        tbs=tbs,
+                        fid=fid,
+                        kw=kw,
+                        idx=forum_idx-1,
+                        count=total_forums
+                    )
+
                 status = result.get('status') or STATUS_FAILED
                 stats[status] = stats.get(status, 0) + 1
                 logger.info(f"{user_prefix} {describe_issue(result)}")
@@ -612,10 +641,13 @@ def main():
             logger.info(
                 f"{user_prefix} 处理完成: 共 {total_forums} 个贴吧, "
                 f"成功 {stats[STATUS_SUCCESS]}, 已签 {stats[STATUS_ALREADY]}, "
-                f"失败 {stats[STATUS_FAILED]}, 假成功 {stats[STATUS_FAKE]}, "
-                f"未确认 {stats[STATUS_UNVERIFIED]}"
+                f"失败 {stats[STATUS_FAILED]}, 被屏蔽 {stats[STATUS_SHIELDED]}, "
+                f"假成功 {stats[STATUS_FAKE]}, 未确认 {stats[STATUS_UNVERIFIED]}"
             )
+            # 被屏蔽的吧本来就签不了，不算「签到没成功」，不计入警告
             bad = stats[STATUS_FAILED] + stats[STATUS_FAKE] + stats[STATUS_UNVERIFIED]
+            if stats[STATUS_SHIELDED]:
+                logger.info(f"{user_prefix} 另有 {stats[STATUS_SHIELDED]} 个贴吧已被屏蔽/目录异常，本次无法签到")
             if bad:
                 logger.warning(f"{user_prefix} 有 {bad} 个贴吧没有签到成功，原因见上面 [明细] 行")
                 emit_annotation('warning', f"{user_prefix} 有 {bad} 个贴吧没有签到成功")
