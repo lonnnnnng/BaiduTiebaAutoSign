@@ -9,8 +9,10 @@ import random
 from typing import Dict, List, Optional, Union
 
 # 配置日志（只输出到 stdout/stderr，CI 里直接进 Action 日志，不落本地文件）
+# LOG_LEVEL=DEBUG 可看到列表分页、tbs 刷新、重签过程等细节
+LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[logging.StreamHandler()]
 )
@@ -68,6 +70,7 @@ PAGE_RETRY = 1          # 单页请求失败时的重试次数
 
 # tbs 刷新
 TBS_REFRESH_EVERY = 30  # 每签这么多贴吧刷新一次 tbs
+PROGRESS_EVERY = 50     # 每签这么多贴吧打一条进度，避免日志刷屏
 # 340006 实测与 tbs 无关（刷新 tbs 后重签仍是 340006），不再放进这里
 TBS_RETRY_CODES = set()
 SHIELD_CODES = {'340006'}   # 吧被屏蔽 / 目录未审批：本来就签不了，不算脚本失败
@@ -175,7 +178,7 @@ def get_tbs(bduss: str) -> str:
     :param bduss: 用户BDUSS
     :return: tbs字符串
     """
-    logger.info("开始获取tbs")
+    logger.debug("开始获取tbs")
     headers = HEADERS.copy()
     headers.update({COOKIE: f"{BDUSS}={bduss}"})
     
@@ -184,7 +187,7 @@ def get_tbs(bduss: str) -> str:
         if str(result.get('is_login', '')) != '1' or TBS not in result:
             raise ValueError(f"BDUSS 可能已失效（is_login={result.get('is_login')}）请重新获取")
         tbs = result[TBS]
-        logger.info("tbs获取成功")
+        logger.debug("tbs获取成功")
         return tbs
     except Exception as e:
         logger.error(f"获取tbs失败: {e}")
@@ -196,7 +199,7 @@ def get_favorite(bduss: str) -> List[Dict]:
     :param bduss: 用户BDUSS
     :return: [{'id': fid, 'name': 吧名}, ...]
     """
-    logger.info("开始获取关注的贴吧")
+    logger.debug("开始获取关注的贴吧")
     forums = []
     seen = set()
     page_no = 1
@@ -252,7 +255,7 @@ def get_favorite(bduss: str) -> List[Dict]:
                 added += 1
 
         has_more = str(res.get('has_more', '0'))
-        logger.info(f"第{page_no}页：新增 {added} 个吧，累计 {len(forums)} 个，has_more={has_more}")
+        logger.debug(f"第{page_no}页：新增 {added} 个吧，累计 {len(forums)} 个，has_more={has_more}")
         if has_more != '1':
             break
         page_no += 1
@@ -262,7 +265,7 @@ def get_favorite(bduss: str) -> List[Dict]:
         logger.warning(f"已翻到最大页数 {MAX_PAGES}，关注列表可能被截断")
     if not forums:
         logger.warning("没有拿到任何关注的贴吧，请检查 BDUSS 是否有效")
-    logger.info(f"共获取到 {len(forums)} 个关注的贴吧")
+    logger.info(f"共获取到 {len(forums)} 个关注的贴吧（{page_no} 页）")
     return forums
 
 def post_sign(
@@ -304,11 +307,6 @@ def slim_resp(resp: Optional[Dict]) -> Dict:
             'total_sign_num', info.get('cout_total_sing_num', info.get('cont_total_sign_num', ''))
         ),
     }
-
-def fmt_field(info: Dict, key: str) -> str:
-    """字段格式化成日志用文本：0 和 False 要保留，缺省才显示 -"""
-    value = info.get(key, '')
-    return '-' if value is None or value == '' else str(value)
 
 def verify_sign(
     bduss: str,
@@ -358,7 +356,6 @@ def client_sign(
     :return: {'kw','fid','status','reason','rank','first','verify','time'}
     """
     log_prefix = f"【{kw}】吧({idx+1}/{count})"
-    logger.info(f"{log_prefix} 开始签到")
 
     record = {
         'kw': kw,
@@ -498,23 +495,68 @@ def empty_stats() -> Dict:
 
 def describe_issue(rec: Dict) -> str:
     """
-    把一条签到记录压成一行，直接写进 Actions 日志里方便对账
+    把一条未成功的签到记录压成一行，格式尽量紧凑
+    例：[失败] 某吧 (fid=123) | 首次 code=300004 加载数据失败 | 原因: ...
     """
     first = rec.get('first') or {}
     verify = rec.get('verify') or {}
-    return (
-        f"[明细] {STATUS_LABELS.get(rec['status'], rec['status'])} | "
-        f"{rec['kw']} (fid={rec['fid']}) | "
-        f"首次 error_code={first.get('error_code') or '空'} "
-        f"error_msg={first.get('error_msg') or '无'} "
-        f"rank={fmt_field(first, 'user_sign_rank')} "
-        f"is_sign_in={fmt_field(first, 'is_sign_in')} "
-        f"连签={fmt_field(first, 'cont_sign_num')} "
-        f"累计={fmt_field(first, 'total_sign_num')} | "
-        f"复检 error_code={verify.get('error_code') or '无'} "
-        f"error_msg={verify.get('error_msg') or '无'} | "
-        f"原因: {rec['reason']}"
+    label = STATUS_LABELS.get(rec['status'], rec['status'])
+
+    parts = [f"[{label}] {rec['kw']} (fid={rec['fid']})"]
+
+    first_desc = f"首次 code={first.get('error_code') or '空'}"
+    if first.get('error_msg'):
+        first_desc += f" {first['error_msg']}"
+    parts.append(first_desc)
+
+    if verify.get('error_code') or verify.get('error_msg') or verify.get('error'):
+        verify_desc = f"复检 code={verify.get('error_code') or '无'}"
+        if verify.get('error_msg'):
+            verify_desc += f" {verify['error_msg']}"
+        if verify.get('error'):
+            verify_desc += f" {verify['error']}"
+        parts.append(verify_desc)
+
+    # 失败且首次已带错误码时不再重复原因；假成功/未确认/异常需要额外说明
+    if rec['status'] != STATUS_FAILED or not first.get('error_code'):
+        parts.append(f"原因: {rec['reason']}")
+
+    return ' | '.join(parts)
+
+def report_issues(user_prefix: str, issues: List[Dict], total: int) -> None:
+    """
+    末尾统一汇总未签到成功的贴吧：
+    - 被屏蔽：只列名单（吧本身签不了，无需处理）
+    - 失败 / 假成功 / 未确认：逐条给错误码与原因，供排查
+    """
+    if not issues:
+        logger.info(f"{user_prefix} {total} 个贴吧全部签到成功")
+        return
+
+    grouped = {}
+    for rec in issues:
+        grouped.setdefault(rec['status'], []).append(rec)
+
+    order = [STATUS_FAILED, STATUS_FAKE, STATUS_UNVERIFIED, STATUS_SHIELDED]
+    counts = ' / '.join(
+        f"{STATUS_LABELS[s]} {len(grouped[s])}" for s in order if grouped.get(s)
     )
+    logger.warning(f"{user_prefix} 未成功 {len(issues)}/{total} 个贴吧（{counts}）")
+
+    # 需要排查的逐条列出
+    for status in order:
+        if status == STATUS_SHIELDED:
+            continue
+        for rec in grouped.get(status) or []:
+            logger.warning(f"{user_prefix}   {describe_issue(rec)}")
+
+    # 被屏蔽的只给名单
+    shielded = grouped.get(STATUS_SHIELDED) or []
+    if shielded:
+        names = '、'.join(r['kw'] for r in shielded)
+        logger.warning(
+            f"{user_prefix}   被屏蔽 {len(shielded)} 个（无法签到，可忽略）：{names}"
+        )
 
 
 def emit_annotation(level: str, message: str) -> None:
@@ -559,8 +601,9 @@ def main():
             total_forums = len(forums)
             last_request_time = time.time()
             stats = empty_stats()
+            issues = []
 
-            # 逐个贴吧签到，每条结果都以 [明细] 开头写进日志
+            # 逐个贴吧签到；成功的不打日志，未成功的收集到 issues 末尾统一汇总
             for forum_idx, forum in enumerate(forums, 1):
                 fid = str(forum.get('id') or '').strip()
                 kw = str(forum.get('name') or '').strip()
@@ -577,7 +620,7 @@ def main():
                         'time': time.strftime('%Y-%m-%d %H:%M:%S'),
                     }
                     stats[STATUS_FAILED] += 1
-                    logger.info(f"{user_prefix} {describe_issue(record)}")
+                    issues.append(record)
                     continue
 
                 last_request_time = smart_delay(last_request_time)
@@ -591,7 +634,7 @@ def main():
                 if forum_idx > 1 and (forum_idx - 1) % TBS_REFRESH_EVERY == 0:
                     try:
                         tbs = get_tbs(bduss)
-                        logger.info(f"{user_prefix} 已刷新 tbs（第{forum_idx}个吧开始前）")
+                        logger.debug(f"{user_prefix} 已刷新 tbs（第{forum_idx}个吧开始前）")
                     except Exception as e:
                         logger.warning(f"{user_prefix} 刷新 tbs 失败，继续用旧 tbs: {e}")
 
@@ -607,7 +650,7 @@ def main():
                 # tbs 失效：刷新后原样重签一次
                 first_code = str((result.get('first') or {}).get('error_code') or '')
                 if result.get('status') == STATUS_FAILED and first_code in TBS_RETRY_CODES:
-                    logger.warning(f"{user_prefix} 【{kw}】返回 {first_code}（tbs 失效），刷新 tbs 后重签一次")
+                    logger.debug(f"{user_prefix} 【{kw}】返回 {first_code}（tbs 失效），刷新 tbs 后重签一次")
                     try:
                         tbs = get_tbs(bduss)
                         result = client_sign(
@@ -623,7 +666,7 @@ def main():
 
                 # 服务端临时错误：直接重签一次（不需要刷新 tbs）
                 if result.get('status') == STATUS_FAILED and first_code in RETRY_CODES:
-                    logger.warning(f"{user_prefix} 【{kw}】返回 {first_code}（服务端临时错误），重签一次")
+                    logger.debug(f"{user_prefix} 【{kw}】返回 {first_code}（服务端临时错误），重签一次")
                     time.sleep(1.5 + random.uniform(0, 1))
                     result = client_sign(
                         bduss=bduss,
@@ -636,7 +679,11 @@ def main():
 
                 status = result.get('status') or STATUS_FAILED
                 stats[status] = stats.get(status, 0) + 1
-                logger.info(f"{user_prefix} {describe_issue(result)}")
+                if status not in (STATUS_SUCCESS, STATUS_ALREADY):
+                    issues.append(result)
+
+                if forum_idx % PROGRESS_EVERY == 0 and forum_idx < total_forums:
+                    logger.info(f"{user_prefix} 进度 {forum_idx}/{total_forums}")
 
             logger.info(
                 f"{user_prefix} 处理完成: 共 {total_forums} 个贴吧, "
@@ -644,12 +691,13 @@ def main():
                 f"失败 {stats[STATUS_FAILED]}, 被屏蔽 {stats[STATUS_SHIELDED]}, "
                 f"假成功 {stats[STATUS_FAKE]}, 未确认 {stats[STATUS_UNVERIFIED]}"
             )
+
+            # 末尾汇总未成功的贴吧（被屏蔽只列名单，其余逐条给原因）
+            report_issues(user_prefix, issues, total_forums)
+
             # 被屏蔽的吧本来就签不了，不算「签到没成功」，不计入警告
             bad = stats[STATUS_FAILED] + stats[STATUS_FAKE] + stats[STATUS_UNVERIFIED]
-            if stats[STATUS_SHIELDED]:
-                logger.info(f"{user_prefix} 另有 {stats[STATUS_SHIELDED]} 个贴吧已被屏蔽/目录异常，本次无法签到")
             if bad:
-                logger.warning(f"{user_prefix} 有 {bad} 个贴吧没有签到成功，原因见上面 [明细] 行")
                 emit_annotation('warning', f"{user_prefix} 有 {bad} 个贴吧没有签到成功")
 
         except Exception as e:
